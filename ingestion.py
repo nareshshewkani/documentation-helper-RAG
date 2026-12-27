@@ -1,0 +1,125 @@
+import os
+import asyncio
+import ssl
+from typing import List, Dict, Any
+import certifi
+from dotenv import load_dotenv
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_chroma import Chroma
+from langchain_pinecone import PineconeVectorStore
+from langchain_core.documents import Document
+from langchain_tavily import TavilyCrawl, TavilyExtract, TavilyMap
+from logger import *
+from langchain_ollama import OllamaEmbeddings
+import re
+import requests
+
+load_dotenv()
+
+# Setting up (Overriding) SSL Context to prevent SSL Unverified Certificate error.
+ssl_context = ssl.create_default_context(cafile=certifi.where())
+os.environ["SSL_CERT_FILE"] = certifi.where()
+os.environ["REQUESTS_CA_BUNDLE"] = certifi.where()
+
+embedding = OllamaEmbeddings(
+    # model="qwen3-embedding:0.6b", show_progress_bar=True, chunk_size=50, retry_min_seconds=10
+    model="qwen3-embedding:0.6b"
+)
+
+# Use this if you want to persist it locally (files) without a vector store like Pinecone/pgVector
+# chroma = Chroma(persist_directory="chroma_db", embedding=embedding)
+
+vectorstore = PineconeVectorStore(index_name=os.environ.get("PINECONE_INDEX_NAME"), embedding=embedding)
+
+# This tool is to extract content of the provided link
+tavily_extract = TavilyExtract()
+
+# This tool is used to provide the structure of the website
+tavily_map = TavilyMap(max_depth=5, max_breadth=20, max_pages=1000)
+
+#
+tavily_crawl = TavilyCrawl()
+
+LLMS_TXT = "https://docs.langchain.com/llms.txt"
+
+def get_documentation_urls()->List[str]:
+    """Find every langchain Python docs page through the site's llms.txt"""
+    llms_txt = requests.get(LLMS_TXT, timeout=30).text
+    python_line = next(line for line in llms_txt.splitlines() if "Build / Python" in line)
+    python_index = re.search(r"\((https://\S+?\.txt)\)", python_line).group(1)
+    index = requests.get(python_index, timeout=30).text
+    urls = re.findall(r"\((https://docs\.langchain\.com/\S+?\.md)\)", index)
+    return [url for url in urls if "/oss/python/" in url]
+
+def chunk_urls(urls:List[str], chunk_size:int=20)-> List[List[str]]:
+    """Split the URLs into. batches for Tavily Extract."""
+    return [urls[i: i+ chunk_size] for i in range(0, len(urls), chunk_size)]
+
+
+async def extract_batch(urls: List[str], batch_num: int)-> List[Dict[str, Any]]:
+    """Extract one batch of URLs with TavilyExtract"""
+    log_info(f"🔄 TavilyExtract: Processing batch {batch_num} with {len(urls)} URLs")
+    response = await tavily_extract.ainvoke(input={"urls": urls})
+    results = response.get("results", [])
+    log_success(f"TavilyExtract: Completed batch {batch_num} - {len(results)} pages")
+    return results
+
+async def async_extract(url_batches: List[List[str]]) -> List[Document]:
+    """Extract all batches concurrently and turn each page into a LangChain Document."""
+    log_header("DOCUMENT EXTRACTION PHASE")
+    tasks = [extract_batch(batch, i + 1) for i, batch in enumerate(url_batches)]
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+
+    all_docs = []
+    for batch_num, batch_results in enumerate(results, start=1):
+        if isinstance(batch_results, Exception):
+            log_error(f"TavilyExtract: Batch {batch_num} failed - {batch_results}")
+            continue
+        for result in batch_results:
+            if not result.get("raw_content"):
+                log_warning(f"TavilyExtract: Skipping {result.get('url')} - no content")
+                continue
+            all_docs.append(
+                Document(
+                    page_content=result["raw_content"],
+                    metadata={"source": result["url"]},
+                )
+            )
+    log_success(f"TavilyExtract: Extracted {len(all_docs)} documents")
+    return all_docs
+
+
+
+
+
+
+
+async def main():
+    """Main async function to orchestrate the entire process"""
+    log_header("DOCUMENTATION INGESTION PIPELINE")
+
+    log_info(f"llms.txt: Reading the documentation from {LLMS_TXT}", Colors.PURPLE)
+    urls = get_documentation_urls()
+    log_success(f"llms.txt: Found {len(urls)} documentation pages")
+
+    url_batches = chunk_urls(urls, chunk_size=20)
+    all_docs = await async_extract(url_batches)
+    print(type(all_docs))
+
+    splitter = RecursiveCharacterTextSplitter(chunk_size=4000, chunk_overlap=200)
+    splitted_docs = splitter.split_documents(all_docs)
+
+    log_success(f"Created {len(splitted_docs)} chunks from {len(all_docs)} Documents.")
+
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+
+
+
+
+
+
+
+
